@@ -1,0 +1,282 @@
+PORT=3000
+OPENAI_API_KEY=sua_chave_aqui
+# modelo com visão; pode trocar se quiser
+OPENAI_MODEL=gpt-4o-mini
+{
+  "name": "formulas-site",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js"
+  },
+  "dependencies": {
+    "axios": "^1.7.2",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "multer": "^1.4.5-lts.2",
+    "pdf-parse": "^1.1.1"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.0"
+  }
+}
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const multer = require('multer');
+const fs = require('fs');
+const path = require('path');
+const axios = require('axios');
+const pdfParse = require('pdf-parse');
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: '20mb' }));
+app.use(express.static('public'));
+
+const upload = multer({ dest: 'uploads/' });
+const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
+const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-4o-mini';
+
+function toBase64(filePath) {
+  const data = fs.readFileSync(filePath);
+  return `data:${mimeFromExt(filePath)};base64,${data.toString('base64')}`;
+}
+function mimeFromExt(p) {
+  const ext = path.extname(p).toLowerCase();
+  if (ext === '.png') return 'image/png';
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
+  if (ext === '.webp') return 'image/webp';
+  if (ext === '.pdf') return 'application/pdf';
+  return 'application/octet-stream';
+}
+
+/**
+ * Prompt “único” para:
+ * - ler texto bruto (do PDF ou OCR)
+ * - extrair produto, cor, base-kg e lista de pigmentos/valores
+ * - aplicar escala e converter oz <-> Y
+ * - respeitar opções de arredondamento
+ * Saída: JSON estruturado.
+ */
+function buildMessages({ rawText, targetKg, roundingMode, pigmentRoundRule, assumeY=48 }) {
+  const sys = `Você é um especialista em fórmulas de pigmentação.
+- Unidades: onça (oz) e Y; 1Y = 48 partes.
+- Leia a fórmula (texto OCR ou digitado), identifique produto, cor, e a base (kg) para a qual a fórmula foi escrita.
+- Extraia itens como: "Amarelo Óxido 0Y7,12,5" ou "14,25 oz Preto".
+- Converta vírgula decimal brasileira.
+- ESCALA: recalcular para o peso-alvo informado (kg).
+- CONVERSÃO: sempre devolver em Y fracionado (quociente Y + resto em partes de 0..48).
+- Por padrão, NENHUM arredondamento (resultado puro). Se receber um modo de arredondamento, aplique:
+  - "machine": use degraus [12.5,25,37.5,50,62.5,75,87.5,48] para o resto (0..48).
+  - Pigmentos "Amarelo Óxido" e "Vermelho Óxido": arredondar para cima ao degrau mais próximo.
+  - Demais pigmentos: arredondar para baixo.
+- Se valores vierem em oz, converta para Y (dividindo por 48 para obter Y inteiros + resto).
+- Retorne JSON com:
+{ produto, cor, base_kg_detectada, peso_alvo_kg, itens: [ {pigmento, entrada_unidade, valor_entrada, y_inteiro, y_resto, y_resto_unidade:"partes(0..48)", y_formatado:"2Y 31,25" } ] }`;
+
+  const user = `
+=== TEXTO ORIGINAL ===
+${rawText}
+
+=== PARÂMETROS ===
+Peso-alvo (kg): ${targetKg}
+Arredondamento: ${roundingMode}  (none|machine)
+Regra pigmento: ${pigmentRoundRule}  (oxidos_up|none)
+Y por onça: ${assumeY}
+
+=== FORMATO DE SAÍDA ===
+Responda APENAS com JSON válido (UTF-8), sem explicações extras.`;
+  return [
+    { role: 'system', content: sys },
+    { role: 'user', content: user }
+  ];
+}
+
+async function callOpenAI(messages) {
+  const url = 'https://api.openai.com/v1/chat/completions';
+  const res = await axios.post(url, {
+    model: OPENAI_MODEL,
+    messages,
+    temperature: 0,
+    response_format: { type: "json_object" }
+  }, {
+    headers: { Authorization: `Bearer ${OPENAI_API_KEY}` }
+  });
+  return res.data.choices?.[0]?.message?.content;
+}
+
+app.post('/api/convert-text', async (req, res) => {
+  try {
+    const { text, targetKg, roundingMode, pigmentRule } = req.body;
+    if (!text || !targetKg) return res.status(400).json({ error: 'text e targetKg são obrigatórios.' });
+    const messages = buildMessages({
+      rawText: text,
+      targetKg,
+      roundingMode: roundingMode || 'none',
+      pigmentRoundRule: pigmentRule || 'none'
+    });
+    const json = await callOpenAI(messages);
+    return res.json(JSON.parse(json));
+  } catch (e) {
+    console.error(e?.response?.data || e.message);
+    res.status(500).json({ error: 'Falha na conversão.' });
+  }
+});
+
+app.post('/api/upload', upload.single('file'), async (req, res) => {
+  const file = req.file;
+  const { targetKg, roundingMode, pigmentRule } = req.body;
+  if (!file || !targetKg) {
+    if (file) fs.unlinkSync(file.path);
+    return res.status(400).json({ error: 'file e targetKg são obrigatórios.' });
+  }
+  try {
+    let rawText = '';
+    const ext = path.extname(file.originalname).toLowerCase();
+
+    if (ext === '.pdf') {
+      const data = await pdfParse(fs.readFileSync(file.path));
+      rawText = data.text;
+    } else {
+      // imagem → usa visão do modelo
+      const b64 = toBase64(file.path);
+      const messages = [
+        { role: 'system', content: 'Você faz OCR e entende fórmulas de pigmentos (oz/Y).' },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Extraia todo o texto legível desta imagem (use vírgula decimal PT-BR). Responda somente com o texto bruto.' },
+            { type: 'image_url', image_url: { url: b64 } }
+          ]
+        }
+      ];
+      const textJson = await callOpenAI(messages);
+      // nesse chamado pedimos texto puro; pode vir com aspas se o modelo manteve JSON
+      rawText = textJson;
+      try { rawText = JSON.parse(textJson); } catch { /* ok se não for JSON */ }
+      if (typeof rawText === 'object') rawText = JSON.stringify(rawText);
+    }
+
+    // agora pede a conversão estruturada
+    const messages2 = buildMessages({
+      rawText,
+      targetKg,
+      roundingMode: roundingMode || 'none',
+      pigmentRoundRule: pigmentRule || 'none'
+    });
+    const finalJson = await callOpenAI(messages2);
+
+    res.json(JSON.parse(finalJson));
+  } catch (e) {
+    console.error(e?.response?.data || e.message);
+    res.status(500).json({ error: 'Falha ao processar arquivo.' });
+  } finally {
+    try { fs.unlinkSync(req.file.path); } catch {}
+  }
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`OK em http://localhost:${PORT}`));
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Conversor de Fórmulas (foto/PDF)</title>
+  <style>
+    body{font-family:system-ui,Arial,sans-serif;max-width:900px;margin:20px auto;padding:0 10px}
+    .card{border:1px solid #ddd;border-radius:8px;padding:14px;margin:10px 0}
+    label{font-weight:600}
+    input,select,textarea,button{font-size:16px}
+    textarea{width:100%;height:140px}
+    table{width:100%;border-collapse:collapse;margin-top:10px}
+    th,td{border:1px solid #ddd;padding:8px;text-align:left}
+    .row{display:flex;gap:10px;flex-wrap:wrap}
+    .row > *{flex:1}
+    .muted{color:#666}
+    pre{white-space:pre-wrap;background:#f8f8f8;padding:10px;border-radius:6px}
+  </style>
+</head>
+<body>
+  <h1>Conversor de Fórmulas com Foto/PDF</h1>
+
+  <div class="card">
+    <div class="row">
+      <div>
+        <label>Peso alvo (kg)</label><br/>
+        <input id="targetKg" type="number" min="0" step="0.01" placeholder="ex: 800">
+      </div>
+      <div>
+        <label>Arredondamento</label><br/>
+        <select id="rounding">
+          <option value="none" selected>Sem arredondar (padrão)</option>
+          <option value="machine">Régua da máquina (12,5/25/37,5/50/62,5/75/87,5/1Y)</option>
+        </select>
+      </div>
+      <div>
+        <label>Regra por pigmento (só se usar “machine”)</label><br/>
+        <select id="pigRule">
+          <option value="none" selected>Sem regra especial</option>
+          <option value="oxidos_up">Óxidos (Am/Verm) ↑; demais ↓</option>
+        </select>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Opção A — Texto colado</h3>
+    <textarea id="text" placeholder="Cole aqui o texto da fórmula (ou escrever: produto, cor, base, e pigmentos...)"></textarea>
+    <button id="sendText">Converter</button>
+  </div>
+
+  <div class="card">
+    <h3>Opção B — Foto (câmera) ou PDF</h3>
+    <input id="file" type="file" accept="image/*,application/pdf" capture="environment">
+    <div class="muted">Aceita JPG/PNG ou PDF. Em celular, abrirá a câmera.</div>
+    <button id="sendFile">Enviar arquivo</button>
+  </div>
+
+  <div class="card">
+    <h3>Resultado</h3>
+    <div id="status" class="muted">—</div>
+    <div id="result"></div>
+  </div>
+
+<script>
+const $ = sel => document.querySelector(sel);
+function render(json) {
+  if (!json || !json.itens) { $('#result').innerHTML = '<div class="muted">Nada retornado.</div>'; return; }
+  let html = '';
+  html += `<div><b>Produto:</b> ${json.produto||'-'} &nbsp; <b>Cor:</b> ${json.cor||'-'}</div>`;
+  html += `<div><b>Base detectada:</b> ${json.base_kg_detectada||'?'} kg &nbsp; <b>Peso alvo:</b> ${json.peso_alvo_kg||'?'} kg</div>`;
+  html += `<table><thead><tr><th>Pigmento</th><th>Valor lido</th><th>Y Inteiro</th><th>Resto (0..48)</th><th>Formato</th></tr></thead><tbody>`;
+  for (const it of json.itens) {
+    html += `<tr>
+      <td>${it.pigmento}</td>
+      <td>${(it.valor_entrada??'')+' '+(it.entrada_unidade??'')}</td>
+      <td>${it.y_inteiro}</td>
+      <td>${Number(it.y_resto).toFixed(2)}</td>
+      <td><b>${it.y_formatado}</b></td>
+    </tr>`;
+  }
+  html += `</tbody></table>`;
+  $('#result').innerHTML = html;
+}
+
+$('#sendText').onclick = async () => {
+  const text = $('#text').value.trim();
+  const targetKg = $('#targetKg').value;
+  const roundingMode = $('#rounding').value;
+  const pigmentRule = $('#pigRule').value;
+  if (!text || !targetKg) { $('#status').textContent = 'Informe texto e peso alvo.'; return; }
+  $('#status').textContent = 'Processando...';
+  try {
+    const r = await fetch('/api/convert-text', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ text, targetKg, roundingMode, pigmentRule })
+    });
+    const j = await r.json();
+    if (!
